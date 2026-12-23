@@ -1,7 +1,9 @@
 //! Instruction decoding for x86 (16/32/64-bit, via iced-x86) and ARM (A64 and A32/T32, via
 //! yaxpeax-arm), into one architecture-neutral [`Insn`].
 
-use iced_x86::{ConditionCode, Decoder, DecoderOptions, FlowControl, Formatter, InstructionInfoFactory, IntelFormatter, Mnemonic, OpAccess, OpKind, Register};
+use iced_x86::{
+    ConditionCode, Decoder, DecoderOptions, FlowControl, Formatter, InstructionInfoFactory, IntelFormatter, Mnemonic, OpAccess, OpKind, Register, RflagsBits,
+};
 use serde::Serialize;
 use yaxpeax_arch::{Decoder as _, LengthedInstruction, U8Reader};
 
@@ -282,6 +284,8 @@ pub struct Insn {
     pub reads: Vec<String>,
     pub writes: Vec<String>,
     pub sets_flags: bool,
+    /// Its result depends on the condition flags (`jcc`, `setcc`, `adc`, `csel`, A32 `movne`).
+    pub reads_flags: bool,
 }
 
 impl Insn {
@@ -491,6 +495,8 @@ fn decode_x86(bitness: u32, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> 
             Mnemonic::Jcxz | Mnemonic::Jecxz | Mnemonic::Jrcxz => Some(Cond::RegZero("rcx".into())),
             _ => x86_cond(ins.condition_code()),
         },
+        // setcc and cmovcc
+        Flow::Next if ins.op_count() <= 2 => x86_cond(ins.condition_code()),
         _ => None,
     };
     // Branch targets are not data references.
@@ -508,8 +514,9 @@ fn decode_x86(bitness: u32, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> 
         }
         match u.access() {
             OpAccess::Read | OpAccess::CondRead => push_unique(&mut reads, n),
-            OpAccess::Write | OpAccess::CondWrite => push_unique(&mut writes, n),
-            OpAccess::ReadWrite | OpAccess::ReadCondWrite => {
+            OpAccess::Write => push_unique(&mut writes, n),
+            // A conditional write may keep the old value, so it reads it too.
+            OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite => {
                 push_unique(&mut reads, n.clone());
                 push_unique(&mut writes, n);
             }
@@ -547,7 +554,9 @@ fn decode_x86(bitness: u32, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> 
     } else {
         (format!("{mnem:?}").to_ascii_lowercase(), String::new())
     };
-    Some(Insn { addr, len, mnemonic, operands, kind, flow, cond, refs, ops, reads, writes, sets_flags: ins.rflags_modified() != 0 })
+    let sets_flags = ins.rflags_modified() != 0;
+    let reads_flags = ins.rflags_read() & (RflagsBits::OF | RflagsBits::SF | RflagsBits::ZF | RflagsBits::AF | RflagsBits::CF | RflagsBits::PF) != 0;
+    Some(Insn { addr, len, mnemonic, operands, kind, flow, cond, refs, ops, reads, writes, sets_flags, reads_flags })
 }
 
 fn full_name_str(r: &str) -> Option<String> {
@@ -674,6 +683,27 @@ fn a64_shift(style: A64Shift) -> Shift {
         S::SXTW => Shift::Sxtw,
         S::SXTX => Shift::Sxtx,
     }
+}
+
+/// The condition of a 4-bit A64 condition code; the last two codes mean "always".
+fn a64_cond(code: u8) -> Option<Cond> {
+    Some(match code {
+        0 => Cond::Eq,
+        1 => Cond::Ne,
+        2 => Cond::AboveEq,
+        3 => Cond::Below,
+        4 => Cond::Sign,
+        5 => Cond::NotSign,
+        6 => Cond::Overflow,
+        7 => Cond::NotOverflow,
+        8 => Cond::Above,
+        9 => Cond::BelowEq,
+        10 => Cond::Ge,
+        11 => Cond::Lt,
+        12 => Cond::Gt,
+        13 => Cond::Le,
+        _ => return None,
+    })
 }
 
 fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
@@ -823,27 +853,15 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
             ops.push(Op::Imm((!field_mask & ones) as i64));
         }
     }
+    let condition_operand = inst.operands.iter().find_map(|o| if let Operand::ConditionCode(c) = o { Some(*c) } else { None });
     let (flow, cond) = match inst.opcode {
         Opcode::B => (Flow::Jump { target: target.unwrap_or(addr) }, None),
         Opcode::Bcc(c) => {
-            let cond = match c {
-                0 => Cond::Eq,
-                1 => Cond::Ne,
-                2 => Cond::AboveEq,
-                3 => Cond::Below,
-                4 => Cond::Sign,
-                5 => Cond::NotSign,
-                6 => Cond::Overflow,
-                7 => Cond::NotOverflow,
-                8 => Cond::Above,
-                9 => Cond::BelowEq,
-                10 => Cond::Ge,
-                11 => Cond::Lt,
-                12 => Cond::Gt,
-                13 => Cond::Le,
-                _ => Cond::Eq,
-            };
-            if c >= 14 { (Flow::Jump { target: target.unwrap_or(addr) }, None) } else { (Flow::Cond { target: target.unwrap_or(addr) }, Some(cond)) }
+            let target = target.unwrap_or(addr);
+            match a64_cond(c) {
+                Some(cond) => (Flow::Cond { target }, Some(cond)),
+                None => (Flow::Jump { target }, None),
+            }
         }
         Opcode::CBZ | Opcode::CBNZ => {
             let r = ops.iter().find_map(|o| if let Op::Reg(r) = o { Some(r.clone()) } else { None }).unwrap_or_default();
@@ -859,6 +877,7 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
         Opcode::BR | Opcode::BRAA | Opcode::BRAAZ | Opcode::BRAB | Opcode::BRABZ => (Flow::IndirectJump { slot: None }, None),
         Opcode::RET | Opcode::RETAA | Opcode::RETAB => (Flow::Return, None),
         Opcode::BRK | Opcode::HLT | Opcode::UDF => (Flow::Stop, None),
+        Opcode::CSEL | Opcode::CSINC | Opcode::CSINV | Opcode::CSNEG => (Flow::Next, condition_operand.and_then(a64_cond)),
         _ => (Flow::Next, None),
     };
     let kind = match inst.opcode {
@@ -984,6 +1003,7 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
         push_unique(&mut writes, "x30".into());
     }
     let sets_flags = matches!(inst.opcode, Opcode::SUBS | Opcode::ADDS | Opcode::ANDS | Opcode::CCMP | Opcode::CCMN) || op_name.starts_with("FCMP");
+    let reads_flags = condition_operand.is_some() || matches!(inst.opcode, Opcode::Bcc(_) | Opcode::ADC | Opcode::ADCS | Opcode::SBC | Opcode::SBCS);
     let (mnemonic, operands) = if fmt {
         let (m, o) = split_text(&inst.to_string());
         (m, absolutize(&o, if inst.opcode == Opcode::ADRP { addr & !0xfff } else { addr }))
@@ -1015,7 +1035,7 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
         Some(ops) => (Kind::Mov, ops),
         None => (kind, ops),
     };
-    Some(Insn { addr, len: 4, mnemonic, operands, kind, flow, cond, refs, ops, reads, writes, sets_flags })
+    Some(Insn { addr, len: 4, mnemonic, operands, kind, flow, cond, refs, ops, reads, writes, sets_flags, reads_flags })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1238,7 +1258,9 @@ fn decode_a32(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
     };
     let (mnemonic, operands) = if fmt { split_text(&inst.to_string()) } else { (name, String::new()) };
     let operands = absolutize(&operands, addr.wrapping_add(pc_bias));
-    Some(Insn { addr, len, mnemonic, operands, kind, flow, cond, refs, ops, reads, writes, sets_flags: inst.s || matches!(kind, Kind::Cmp | Kind::Test) })
+    let sets_flags = inst.s || matches!(kind, Kind::Cmp | Kind::Test);
+    let reads_flags = conditional || matches!(inst.opcode, Opcode::ADC | Opcode::SBC | Opcode::RSC);
+    Some(Insn { addr, len, mnemonic, operands, kind, flow, cond, refs, ops, reads, writes, sets_flags, reads_flags })
 }
 
 // ---------------------------------------------------------------------------------------------

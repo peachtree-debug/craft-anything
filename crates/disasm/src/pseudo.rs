@@ -627,6 +627,8 @@ impl Lifter<'_> {
                 | Kind::Shl
                 | Kind::Shr
                 | Kind::Sar => i.ops.first().and_then(mem_op).map(Some),
+                // setcc and csel into a register
+                Kind::Other if i.cond.is_some() && matches!(i.ops.first(), Some(Op::Reg(_))) => None,
                 // An instruction the lifter doesn't model (A32 `strb`, x86 `stosb`) may write its
                 // memory operand at a width that isn't known, or memory it doesn't name at all.
                 Kind::Other if self.mode.is_x86() => match (i.mnemonic.split_ascii_whitespace().next_back(), i.ops.as_slice()) {
@@ -687,6 +689,8 @@ impl Lifter<'_> {
             let mut stmt: Option<String> = None;
             // set when this statement leaves its destination holding a known constant
             let mut const_def: Option<(String, u64)> = None;
+            // set when this statement's value comes from the compare in `flag_src`
+            let mut from_flags = false;
             // A store's first operand is the register it reads (`str r1, [r4]`), not a destination:
             // recording it would fold the store's own statement away as that register's value.
             let dest_reg = match (i.kind, i.ops.first()) {
@@ -715,6 +719,15 @@ impl Lifter<'_> {
                 _ if exclusive_memory || (i.kind == Kind::StorePair && !matches!(i.ops.first(), Some(Op::Reg(_)))) => {
                     self.asm_fallbacks += 1;
                     stmt = Some(format!("__asm(\"{}\");", escape(&i.text())));
+                }
+                (_, Flow::Next) if i.reads_flags => {
+                    from_flags = true;
+                    stmt = self.flag_value(i, flag_src, insns.get(..k).unwrap_or(&[]));
+                    if stmt.is_none() {
+                        self.asm_fallbacks += 1;
+                        let src = flag_src.map_or_else(|| "an earlier block".into(), |f| f.text().replace("*/", "* /"));
+                        stmt = Some(format!("__asm(\"{}\"); /* flags from {src} */", escape(&i.text())));
+                    }
                 }
                 (_, Flow::Call { .. } | Flow::IndirectCall { .. }) => {
                     let name = self.call_name(i);
@@ -838,7 +851,7 @@ impl Lifter<'_> {
                         stmt = Some(format!("{} = pop();", d.clone().unwrap_or_default()));
                     }
                 }
-                (Kind::Cmp | Kind::Test, _) => flag_src = Some(i),
+                (Kind::Cmp | Kind::Test, _) => {}
                 (Kind::Mov | Kind::MovSx | Kind::MovZx, _) if i.ops.len() >= 2 => {
                     let (dd, ss) = (d.clone().unwrap_or_default(), s.clone().unwrap_or_default());
                     let zero_dst = self.mode == Mode::A64 && is_zero_reg(i.ops.first());
@@ -908,9 +921,6 @@ impl Lifter<'_> {
                         _ => "*",
                     };
                     let dd = d.clone().unwrap_or_default();
-                    if i.sets_flags {
-                        flag_src = Some(i);
-                    }
                     if dest_reg.as_deref().is_some_and(frame_reg) && matches!(i.kind, Kind::Add | Kind::Sub) {
                         // stack frame adjustment
                     } else if self.mode == Mode::A64 && is_zero_reg(i.ops.first()) {
@@ -934,11 +944,9 @@ impl Lifter<'_> {
                     }
                 }
                 (Kind::Inc, _) => {
-                    flag_src = Some(i);
                     stmt = Some(format!("{}++;", d.clone().unwrap_or_default()));
                 }
                 (Kind::Dec, _) => {
-                    flag_src = Some(i);
                     stmt = Some(format!("{}--;", d.clone().unwrap_or_default()));
                 }
                 (Kind::Not, _) => stmt = Some(format!("{0} = ~{0};", d.clone().unwrap_or_default())),
@@ -991,12 +999,14 @@ impl Lifter<'_> {
                     }
                 }
                 _ => {
-                    if i.sets_flags {
-                        flag_src = Some(i);
-                    }
                     self.asm_fallbacks += 1;
                     stmt = Some(format!("__asm(\"{}\");", escape(&i.text())));
                 }
+            }
+            // The compare this instruction's own value came from, before its flags replace that one's.
+            let compared = flag_src.filter(|_| from_flags);
+            if i.sets_flags {
+                flag_src = Some(i);
             }
             // Writing a register invalidates earlier pending expressions that read it (before
             // recording this instruction's own new pending expression). For calls, arguments were
@@ -1029,11 +1039,19 @@ impl Lifter<'_> {
                     let expr = stmts.last().and_then(|l| l.split_once(" = ").map(|(_, e)| e.trim_end_matches(';').to_string()));
                     match expr {
                         Some(e) if !e.contains(';') && !matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. }) => {
-                            let deps = if const_def.is_some() { Vec::new() } else { i.reads.clone() };
-                            defs.insert(
-                                r.clone(),
-                                PendingAssign { target: r.clone(), inline: Some(InlineExpr { idx: stmts.len() - 1, expr: e, deps, mem: read_mem.clone() }) },
-                            );
+                            let mut deps = if const_def.is_some() { Vec::new() } else { i.reads.clone() };
+                            // A condition also reads what was compared; one on memory stays a statement.
+                            let mut inline = true;
+                            if let Some(c) = compared {
+                                deps.extend(c.reads.iter().chain(&c.writes).cloned());
+                                inline = !c.ops.iter().any(|o| matches!(o, Op::Mem(_)));
+                            }
+                            let inline = inline.then(|| InlineExpr { idx: stmts.len() - 1, expr: e, deps, mem: read_mem.clone() });
+                            defs.insert(r.clone(), PendingAssign { target: r.clone(), inline });
+                        }
+                        // Kept as assembly, it still sets the register a later call may pass.
+                        None if from_flags => {
+                            defs.insert(r.clone(), PendingAssign { target: r.clone(), inline: None });
                         }
                         _ => {
                             defs.remove(r);
@@ -1080,6 +1098,49 @@ impl Lifter<'_> {
 
     fn ret_reg_name(&self) -> String {
         if self.ret_reg.is_empty() { self.ret_canon() } else { self.ret_reg.clone() }
+    }
+
+    /// The statement for `setcc`, `cmovcc` or an A64 conditional select whose flags came from `src`,
+    /// the last flag-setting instruction in `before`. `None` when C can't say it exactly: another
+    /// kind of condition, or an operand that changed since the compare.
+    fn flag_value(&mut self, i: &Insn, src: Option<&Insn>, before: &[Insn]) -> Option<String> {
+        let (c, src) = (i.cond.as_ref()?, src?);
+        let zero_test = matches!(c, Cond::Eq | Cond::Ne | Cond::Sign | Cond::NotSign);
+        let exact = match src.kind {
+            Kind::Cmp => zero_test || c.op().is_some(),
+            Kind::Test => zero_test || (c.op().is_some() && !c.unsigned()),
+            Kind::Add | Kind::Sub | Kind::And | Kind::Or | Kind::Xor | Kind::Inc | Kind::Dec | Kind::Neg => zero_test,
+            _ => false,
+        };
+        // A conditional A32 compare or an `adc` depends on more than its own operands.
+        if !exact || (src.reads_flags && src.kind == Kind::Cmp) {
+            return None;
+        }
+        // shortcut: only the last 64 instructions are searched, so a long block stays linear.
+        let distance = before.iter().rev().take(64).position(|n| std::ptr::eq(n, src))?;
+        let on_memory = src.ops.iter().any(|o| matches!(o, Op::Mem(_)));
+        let changed = before.iter().rev().take(distance).any(|n| {
+            n.writes.iter().any(|w| src.reads.contains(w) || src.writes.contains(w))
+                || (on_memory
+                    && !(matches!(n.ops.first(), Some(Op::Reg(_)))
+                        && (n.cond.is_some() || matches!(n.kind, Kind::Mov | Kind::MovSx | Kind::MovZx | Kind::Lea))))
+        });
+        if changed {
+            return None;
+        }
+        let cond = self.condition(Some(c), Some(src));
+        let ops: Vec<String> = i.ops.iter().map(|o| self.op(o)).collect();
+        let zero = is_zero_reg(i.ops.get(1)) && is_zero_reg(i.ops.get(2));
+        Some(match (ops.as_slice(), i.mnemonic.as_str()) {
+            ([d], _) if self.mode.is_x86() => format!("{d} = {cond};"),
+            ([d, s], _) if self.mode.is_x86() && i.kind == Kind::Mov => format!("{d} = ({cond}) ? {s} : {d};"),
+            ([d, ..], "cset") if zero => format!("{d} = {};", cond_negate_text(&cond)),
+            ([d, a, b, _], "csel") => format!("{d} = ({cond}) ? {a} : {b};"),
+            ([d, a, b, _], "csinc" | "cinc") => format!("{d} = ({cond}) ? {a} : {b} + 1;"),
+            ([d, a, b, _], "csinv" | "cinv" | "csetm") => format!("{d} = ({cond}) ? {a} : ~{b};"),
+            ([d, a, b, _], "csneg" | "cneg") => format!("{d} = ({cond}) ? {a} : -{b};"),
+            _ => return None,
+        })
     }
 
     fn condition(&mut self, c: Option<&Cond>, src: Option<&Insn>) -> String {
