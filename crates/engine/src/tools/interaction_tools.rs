@@ -261,6 +261,30 @@ fn safe_command(part: &str) -> bool {
     SAFE_COMMANDS.iter().any(|s| padded.starts_with(s) && (s.ends_with(' ') || padded.get(s.len()..).is_some_and(|r| r.starts_with(' '))))
 }
 
+/// Whether a listed git command keeps to the app: it names no file to write (`--output`), compares
+/// no files outside git (`--no-index`) and names no path that leads out of `app`. Read with the
+/// shell's escapes out and as separators, and strictly: a `{` the shell may expand asks too.
+fn git_stays_inside(part: &str, app: &Path) -> bool {
+    let leaves = |p: &str| {
+        let path = Path::new(p);
+        let climbs = path.has_root() || path.is_absolute() || path.components().any(|c| c == Component::ParentDir);
+        p.starts_with('~') || (climbs && !resolve_as_opened(app, p).is_some_and(|p| really_inside(app, &p)))
+    };
+    shell_words(part).iter().all(|word| {
+        let plain = without(word, &['\\', '^']);
+        // git takes a long option cut short (`--outp`), so the start is enough.
+        let writes = ["--ou", "--no-i"].iter().any(|o| plain.starts_with(o));
+        let expands = word.replace("@{", "").contains('{');
+        !writes
+            && !expands
+            && [plain.clone(), word.replace('\\', "/")].iter().all(|w| {
+                // A short option's value may be joined to it (`-F../x`).
+                let joined = w.strip_prefix('-').map(|o| o.trim_start_matches(|c: char| c.is_ascii_alphabetic()));
+                !leaves(w) && !w.split_once('=').is_some_and(|(_, v)| leaves(v)) && !joined.is_some_and(leaves)
+            })
+    })
+}
+
 /// A command that never exits: a dev server (unless it's a listed build, as `npx vite build` is
 /// while `npx vite` serves, #291) or anything in watch mode.
 fn never_exits(part: &str) -> bool {
@@ -366,7 +390,7 @@ fn decide_command(cmd: &str, app: &Path) -> Decision {
                 _ => return ask(),
             }
         }
-        if !(safe_command(part) || engine_build(part)) {
+        if !(safe_command(part) || engine_build(part)) || (part.starts_with("git ") && !git_stays_inside(part, app)) {
             return ask();
         }
     }
@@ -429,7 +453,19 @@ pub fn decide(ws: Option<&Workspace>, tool: &str, input: &Value) -> Decision {
             }
         }
         t if CommandShell::of_tool(t).is_some() => match &app {
-            Some(app) => decide_command(&s("command"), app),
+            Some(app) => {
+                let command = s("command");
+                // A listed command can write one of our records too (`npx eslint -o craft.json`).
+                // git's are held by [`git_stays_inside`], and `echo` only prints here.
+                let named = command.split("&&").map(|p| p.trim().to_ascii_lowercase()).any(|p| {
+                    let writes_nothing = ["git ", "echo "].iter().any(|k| p.starts_with(k));
+                    !writes_nothing && (names_controls(&p) || names_records(&p, ws))
+                });
+                match decide_command(&command, app) {
+                    Decision::Allow if named => Decision::Ask { title: format!("Run a command: `{command}`"), kind },
+                    decision => decision,
+                }
+            }
             None => Decision::Ask { title: format!("Run a command: `{}`", s("command")), kind },
         },
         // Reading the web changes nothing (references, engine docs), so it's allowed unless the
@@ -751,7 +787,15 @@ pub fn never_unasked(ws: Option<&Workspace>, tool: &str, input: &Value) -> Optio
 fn publishes(c: &str) -> bool {
     c.split([';', '&', '|', '\n', '(', ')', '`', '{', '}', '<', '>']).any(|part| {
         let words: Vec<&str> = part.split_whitespace().map(|w| w.trim_matches(|ch: char| matches!(ch, '"' | '\'' | '$'))).filter(|w| !w.is_empty()).collect();
-        words.iter().enumerate().any(|(i, w)| publishes_with(program_name(w), words.get(i + 1..).unwrap_or_default()))
+        words.iter().enumerate().any(|(i, w)| {
+            let (before, rest) = (words.get(..i).unwrap_or_default(), words.get(i + 1..).unwrap_or_default());
+            // `npx vercel@latest` runs vercel.
+            let name = program_name(w);
+            let name = name.split_once('@').map_or(name, |(n, _)| n);
+            // These publish by being run, so only where the word is the program, not a package to install.
+            let run = before.iter().all(|b| b.starts_with('-') || b.contains('=') || RUNNERS.contains(&program_name(b)));
+            publishes_with(name, rest) || (run && publishes_when_run(name, rest))
+        })
     })
 }
 
@@ -984,22 +1028,52 @@ fn program_name(word: &str) -> &str {
     [".exe", ".cmd", ".bat", ".ps1"].iter().find_map(|x| base.strip_suffix(x)).unwrap_or(base)
 }
 
+/// Words that may stand before the program a command runs.
+const RUNNERS: &[&str] = &["npx", "bunx", "npm", "pnpm", "yarn", "bun", "exec", "dlx", "x", "env", "sudo", "bash", "sh"];
+
+/// Whether running `program` puts something online without a word that says so. `vercel` alone
+/// deploys the folder; its other subcommands don't.
+fn publishes_when_run(program: &str, rest: &[&str]) -> bool {
+    const VERCEL_LOCAL: &[&str] =
+        &["build", "dev", "env", "help", "init", "inspect", "link", "list", "login", "logout", "logs", "ls", "pull", "whoami", "--help", "--version"];
+    match program {
+        "vercel" => !rest.iter().any(|w| VERCEL_LOCAL.contains(w)),
+        "surge" | "gh-pages" | "semantic-release" => !rest.iter().any(|w| matches!(*w, "--help" | "--version")),
+        _ => false,
+    }
+}
+
+/// Whether a package manager's words run the project's own `deploy` script (`run deploy:prod`,
+/// `yarn deploy`). `pnpm deploy` only copies a package to a folder.
+fn runs_deploy_script(program: &str, rest: &[&str]) -> bool {
+    let deploy = |w: &str| w == "deploy" || w.starts_with("deploy:");
+    rest.windows(2).any(|p| matches!(p, ["run" | "run-script", s] if deploy(s)))
+        || (matches!(program, "yarn" | "bun") && rest.first().is_some_and(|w| deploy(w)))
+}
+
 /// Whether `program` followed by the words `rest` (to the end of its command) pushes or publishes.
 fn publishes_with(program: &str, rest: &[&str]) -> bool {
     let has = |w: &str| rest.contains(&w);
     match program {
         "git" => {
             // Past git's own options to the subcommand; `-C dir` and `-c key=value` (both `-c`
-            // here, lower-cased) take a value.
+            // here, lower-cased) and these long ones take the next word as their value.
             let mut j = 0;
             while let Some(o) = rest.get(j).filter(|o| o.starts_with('-')) {
-                j += if *o == "-c" { 2 } else { 1 };
+                j += if matches!(*o, "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env") { 2 } else { 1 };
             }
-            rest.get(j) == Some(&"push")
+            match rest.get(j) {
+                Some(&"push" | &"send-pack") => true,
+                Some(&"subtree") => has("push"),
+                _ => false,
+            }
         }
         "gh" => gh_publishes(rest),
         // Wherever the subcommand comes (`npm --registry x publish`, `cargo +nightly publish`).
-        "npm" | "pnpm" | "yarn" | "bun" | "cargo" => has("publish"),
+        "npm" | "pnpm" | "yarn" | "bun" => has("publish") || runs_deploy_script(program, rest),
+        "cargo" => has("publish"),
+        "netlify" | "firebase" => has("deploy"),
+        "wrangler" => has("deploy") || has("publish"),
         "twine" => has("upload"),
         "docker" | "podman" | "gem" => has("push"),
         "dotnet" => has("nuget") && has("push"),
@@ -2032,6 +2106,51 @@ mod tests {
     }
 
     #[test]
+    fn a_listed_git_command_that_could_reach_outside_the_app_asks() {
+        let (_d, w) = ws();
+        let app = w.app_dir();
+        let inside_app = format!("git add \"{}/src/main.rs\"", app.display().to_string().replace('\\', "/"));
+        for ok in [
+            "git log --oneline -5 main..feature/x",
+            "git log --format=%h -L1,5:src/main.rs",
+            "git diff HEAD~2 -- src/a.rs",
+            "git diff stash@{0}",
+            "git commit -am \"Read craft.json in one place\"",
+            "git add public/feed.json",
+            "git init && git add .",
+            &inside_app,
+        ] {
+            assert_eq!(decide(Some(&w), "Bash", &json!({"command": ok})), Decision::Allow, "{ok}");
+        }
+        for ask in [
+            "git log --output=../craft.json --format=format:{}",
+            "git log --output=craft.json",
+            "git log --out\"put\"=notes.txt",
+            "git log --out\\put=notes.txt",
+            "git log --{output=notes.txt,oneline}",
+            "git diff --no-index a b",
+            "git diff /home/me/.ssh/id_rsa a",
+            "git diff ~/.ssh/id_rsa a",
+            "git diff ../../x a",
+            "git commit --file=../../x",
+            "git commit -aF/home/me/.ssh/id_rsa",
+            "git init ../../elsewhere",
+        ] {
+            assert!(matches!(decide(Some(&w), "Bash", &json!({"command": ask})), Decision::Ask { .. }), "{ask}");
+        }
+    }
+
+    #[test]
+    fn a_listed_command_that_names_our_records_is_not_simply_allowed() {
+        let (_d, w) = ws();
+        for cmd in ["npx eslint -o craft.json src", "git log --output=../craft.json", "npx tsc --outFile inbox/1.answer.json"] {
+            assert!(matches!(outcome(Some(&w), true, "Bash", &json!({"command": cmd})), Outcome::RefuseKind { kind: ActionKind::System, .. }), "{cmd}");
+            assert!(matches!(outcome(Some(&w), false, "Bash", &json!({"command": cmd})), Outcome::Ask { .. }), "{cmd}");
+        }
+        assert_eq!(outcome(Some(&w), true, "Bash", &json!({"command": "npm run build && echo wrote feed.json"})), Outcome::Allow);
+    }
+
+    #[test]
     fn engine_builds_go_ahead_but_running_the_game_asks() {
         let (_d, w) = ws();
         let app = w.app_dir();
@@ -2437,6 +2556,24 @@ mod tests {
             "gh api repos/o/r/pulls/1/merge -XPUT",
             "gh api repos/o/r/issues -ftitle=x",
             "gh api repos/o/r/issues --method=POST",
+            // git's options that take their value as the next word.
+            "git --git-dir app/.git push",
+            "git --work-tree app --namespace x push",
+            "git send-pack origin main",
+            "git subtree push --prefix dist origin gh-pages",
+            // Putting a site or an app online.
+            "vercel",
+            "npx --yes vercel@latest ./dist",
+            "npx vercel --prod",
+            "netlify deploy --prod",
+            "npx wrangler pages deploy dist",
+            "firebase deploy",
+            "npx gh-pages -d dist",
+            "surge ./dist",
+            "npx semantic-release",
+            "npm run deploy",
+            "npm --prefix app run deploy:prod",
+            "yarn deploy",
         ] {
             assert_eq!(kind(publish), ActionKind::Publish, "{publish}");
         }
@@ -2459,6 +2596,15 @@ mod tests {
             "gh pr",
             "cd /d/repos/git && ls",
             "npm install && echo published",
+            "git --git-dir app/.git status",
+            "npm install -D vercel wrangler gh-pages semantic-release",
+            "npx vercel build",
+            "vercel --version",
+            "npx wrangler dev",
+            "netlify status",
+            "grep -rn deploy src",
+            "node scripts/deploy-check.js",
+            "pnpm --filter api deploy out",
         ] {
             assert_eq!(kind(reads), ActionKind::Commands, "{reads}");
         }
